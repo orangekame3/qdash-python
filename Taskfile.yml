@@ -1,0 +1,256 @@
+version: '3'
+
+vars:
+  OPENAPI_URL: "https://raw.githubusercontent.com/oqtopus-team/qdash/refs/heads/develop/docs/oas/openapi.json"
+  CONFIG_FILE: ".openapi-python-client-config.yaml"
+  CLIENT_DIR: "qdash_client"
+  BACKUP_DIR: "{{.CLIENT_DIR}}_backup_{{now | date \"20060102_150405\"}}"
+
+tasks:
+  default:
+    desc: Show available tasks
+    cmds:
+      - task --list
+
+  setup:
+    desc: Install dependencies
+    cmds:
+      - |
+        if [ -d "qdash_client" ]; then
+          echo "📦 Installing dependencies (including local package)..."
+          uv sync --group dev
+        else
+          echo "📦 Installing dependencies (dev only, no local package yet)..."
+          uv sync --group dev --no-install-project
+        fi
+
+  clean:
+    desc: Clean up generated files and artifacts
+    cmds:
+      - rm -rf {{.CLIENT_DIR}} 2>/dev/null || true
+      - rm -rf qdash-client generated_client q-dash-api-client 2>/dev/null || true
+      - rm -rf {{.CLIENT_DIR}}_backup_* 2>/dev/null || true
+      - echo "✅ Cleaned up generated files"
+
+  backup:
+    desc: Backup existing client if it exists
+    cmds:
+      - |
+        if [ -d "{{.CLIENT_DIR}}" ]; then
+          cp -r {{.CLIENT_DIR}} {{.BACKUP_DIR}}
+          echo "💾 Backed up existing client to {{.BACKUP_DIR}}"
+        else
+          echo "ℹ️  No existing client to backup"
+        fi
+    status:
+      - "[ ! -d \"{{.CLIENT_DIR}}\" ]"
+
+  download-spec:
+    desc: Download OpenAPI specification
+    cmds:
+      - |
+        echo "📥 Downloading OpenAPI spec from {{.OPENAPI_URL}}"
+        curl -s "{{.OPENAPI_URL}}" -o openapi_current.json
+        echo "✅ OpenAPI spec downloaded"
+
+  generate:
+    desc: Generate client from OpenAPI specification
+    deps: [backup]
+    cmds:
+      - |
+        echo "⚡ Generating QDash client..."
+        if [ -f "{{.CONFIG_FILE}}" ]; then
+          echo "📋 Using configuration file: {{.CONFIG_FILE}}"
+          uv run openapi-python-client generate --config "{{.CONFIG_FILE}}" --url "{{.OPENAPI_URL}}"
+        else
+          echo "⚠️  Configuration file not found, using defaults"
+          uv run openapi-python-client generate --url "{{.OPENAPI_URL}}"
+        fi
+
+  move-client:
+    desc: Move generated client to the correct location
+    cmds:
+      - |
+        echo "📦 Moving generated client..."
+        if [ -d "qdash-client/qdash_client" ]; then
+          mv qdash-client/qdash_client ./{{.CLIENT_DIR}}
+          rm -rf qdash-client
+          echo "✅ Moved from qdash-client/qdash_client"
+        elif [ -d "generated_client/qdash-client/qdash_client" ]; then
+          mv generated_client/qdash-client/qdash_client ./{{.CLIENT_DIR}}
+          rm -rf generated_client
+          echo "✅ Moved from generated_client/qdash-client/qdash_client"
+        elif [ -d "q-dash-api-client/q_dash_api_client" ]; then
+          mv q-dash-api-client/q_dash_api_client ./{{.CLIENT_DIR}}
+          rm -rf q-dash-api-client
+          echo "✅ Moved from q-dash-api-client/q_dash_api_client"
+        else
+          echo "❌ Could not find generated client directory"
+          echo "Available directories:"
+          find . -maxdepth 3 -type d -name "*client*" 2>/dev/null || true
+          exit 1
+        fi
+
+  format:
+    desc: Format generated client code
+    cmds:
+      - |
+        if [ -d "{{.CLIENT_DIR}}" ]; then
+          echo "🎨 Formatting generated code..."
+          uv run ruff format {{.CLIENT_DIR}}/ || echo "⚠️  ruff format failed"
+          uv run ruff check {{.CLIENT_DIR}}/ --fix || echo "⚠️  ruff check failed"
+          echo "✅ Code formatting completed"
+        else
+          echo "❌ Client directory not found"
+          exit 1
+        fi
+
+  validate:
+    desc: Validate generated client structure
+    cmds:
+      - |
+        echo "✅ Validating generated client..."
+        
+        if [ ! -f "{{.CLIENT_DIR}}/__init__.py" ]; then
+          echo "❌ Main module not found"
+          exit 1
+        fi
+        echo "✓ Main module found"
+        
+        if [ ! -d "{{.CLIENT_DIR}}/api" ]; then
+          echo "❌ API modules not found"
+          exit 1
+        fi
+        echo "✓ API modules found"
+        
+        if [ ! -d "{{.CLIENT_DIR}}/models" ]; then
+          echo "❌ Model modules not found"
+          exit 1
+        fi
+        echo "✓ Model modules found"
+        
+        API_FILES=$(find {{.CLIENT_DIR}}/api -name "*.py" 2>/dev/null | wc -l || echo "0")
+        MODEL_FILES=$(find {{.CLIENT_DIR}}/models -name "*.py" 2>/dev/null | wc -l || echo "0")
+        TOTAL_FILES=$(find {{.CLIENT_DIR}} -name "*.py" 2>/dev/null | wc -l || echo "0")
+        
+        echo "📊 Generation summary:"
+        echo "   • API endpoints: $API_FILES files"
+        echo "   • Models: $MODEL_FILES files"
+        echo "   • Total: $TOTAL_FILES Python files"
+
+  cleanup-artifacts:
+    desc: Clean up generation artifacts
+    cmds:
+      - rm -f openapi_current.json 2>/dev/null || true
+      - rm -rf qdash-client generated_client q-dash-api-client 2>/dev/null || true
+
+  regenerate:
+    desc: Complete regeneration process (main task)
+    cmds:
+      - echo "🔄 Starting QDash client regeneration..."
+      - task: setup
+      - task: clean
+      - task: generate
+      - task: move-client
+      - task: format
+      - task: validate
+      - task: cleanup-artifacts
+      - task: summary
+
+  update:
+    desc: Update client only if OpenAPI spec has changed
+    cmds:
+      - task: download-spec
+      - |
+        if [ -f "openapi_previous.json" ] && diff -q openapi_current.json openapi_previous.json > /dev/null 2>&1; then
+          echo "ℹ️  OpenAPI spec unchanged, skipping regeneration"
+          rm -f openapi_current.json
+        else
+          echo "🔄 OpenAPI spec changed, regenerating client..."
+          task regenerate
+          mv openapi_current.json openapi_previous.json
+        fi
+
+  summary:
+    desc: Show generation summary
+    cmds:
+      - |
+        echo ""
+        echo "🎉 Client regeneration completed successfully!"
+        echo ""
+        if ls {{.CLIENT_DIR}}_backup_* 1> /dev/null 2>&1; then
+          BACKUP=$(ls -t {{.CLIENT_DIR}}_backup_* | head -1)
+          OLD_FILES=$(find "$BACKUP" -name "*.py" 2>/dev/null | wc -l || echo "0")
+          NEW_FILES=$(find {{.CLIENT_DIR}} -name "*.py" 2>/dev/null | wc -l || echo "0")
+          echo "📋 Changes:"
+          echo "   • Previous: $OLD_FILES files"
+          echo "   • Current: $NEW_FILES files"
+          if [ "$OLD_FILES" != "$NEW_FILES" ]; then
+            echo "   • File count changed: $OLD_FILES → $NEW_FILES"
+          fi
+          echo ""
+          echo "ℹ️  Backup available: $BACKUP"
+          echo "ℹ️  Remove backup: rm -rf $BACKUP"
+        fi
+        echo ""
+        echo "Usage examples:"
+        echo "  • from qdash_client import AuthenticatedClient"
+        echo "  • from qdash_client.api.chip import list_chips"
+        echo ""
+
+  dev:
+    desc: Development tasks
+    cmds:
+      - echo "🛠️  Development mode"
+      - echo "Available development tasks:"
+      - echo "  • task regenerate  - Full regeneration"
+      - echo "  • task update      - Update if changed"
+      - echo "  • task clean       - Clean artifacts"
+      - echo "  • task format      - Format code"
+
+  check-spec:
+    desc: Check if OpenAPI spec is accessible
+    cmds:
+      - |
+        echo "🔍 Checking OpenAPI specification..."
+        if curl -s --fail "{{.OPENAPI_URL}}" > /dev/null; then
+          echo "✅ OpenAPI spec is accessible"
+          echo "📍 URL: {{.OPENAPI_URL}}"
+        else
+          echo "❌ OpenAPI spec is not accessible"
+          echo "📍 URL: {{.OPENAPI_URL}}"
+          exit 1
+        fi
+
+  info:
+    desc: Show project information
+    cmds:
+      - |
+        echo "📋 QDash Client Generator"
+        echo "========================"
+        echo "OpenAPI URL: {{.OPENAPI_URL}}"
+        echo "Config File: {{.CONFIG_FILE}}"
+        echo "Client Dir:  {{.CLIENT_DIR}}"
+        echo ""
+        if [ -d "{{.CLIENT_DIR}}" ]; then
+          FILES=$(find {{.CLIENT_DIR}} -name "*.py" 2>/dev/null | wc -l || echo "0")
+          echo "✅ Client exists ($FILES Python files)"
+        else
+          echo "❌ Client not generated yet"
+        fi
+        echo ""
+        echo "Commands:"
+        echo "  task regenerate  - Generate client"
+        echo "  task update      - Update if changed"
+        echo "  task clean       - Clean up"
+
+  # Aliases for convenience
+  regen:
+    desc: Alias for regenerate
+    cmds:
+      - task: regenerate
+
+  gen:
+    desc: Alias for regenerate  
+    cmds:
+      - task: regenerate
